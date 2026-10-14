@@ -15,6 +15,7 @@ import com.seibel.distanthorizons.core.render.QuadTree.LodRenderSection;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.IClientLevelWrapper;
 import com.seibel.distanthorizons.core.wrapperInterfaces.world.ILevelWrapper;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -82,6 +83,11 @@ public class SeasonalLods implements ClientModInitializer {
     private ClientLevelModule target = null;
     private Season.SubSeason lastSubSeason = null;
 
+    // Snow on far terrain needs Season Cache. Off when it is not installed.
+    // SnowTint touches Season Cache classes, so nothing may reference it unless this is true.
+    private boolean snowTint = false;
+    private Integer lastEpoch = null;
+
     // Set from DH's event thread, read on the client tick. -1 means nothing armed.
     private volatile int armedTicks = -1;
 
@@ -103,6 +109,12 @@ public class SeasonalLods implements ClientModInitializer {
             }
         });
 
+        if (FabricLoader.getInstance().isModLoaded("seasoncache")) {
+            SnowTint.register();
+            snowTint = true;
+            LOG.info("Season Cache found. Snow tint on far terrain is active.");
+        }
+
         // Manual trigger, for watching it work: /ssdh reload
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 dispatcher.register(ClientCommands.literal("ssdh")
@@ -110,7 +122,19 @@ public class SeasonalLods implements ClientModInitializer {
                             int n = startSweep();
                             ctx.getSource().sendFeedback(Component.literal("Seasonal LODs: queued " + n + " sections"));
                             return Command.SINGLE_SUCCESS;
-                        }))));
+                        }))
+                        .then(ClientCommands.literal("snow")
+                                .executes(ctx -> {
+                                    ctx.getSource().sendFeedback(Component.literal(snowReport()));
+                                    return Command.SINGLE_SUCCESS;
+                                })
+                                .then(ClientCommands.literal("on").executes(ctx -> setSnow(ctx.getSource(), true)))
+                                .then(ClientCommands.literal("off").executes(ctx -> setSnow(ctx.getSource(), false)))
+                                .then(ClientCommands.literal("reset").executes(ctx -> {
+                                    if (snowTint) SnowTint.resetCounters();
+                                    ctx.getSource().sendFeedback(Component.literal("Snow counters reset"));
+                                    return Command.SINGLE_SUCCESS;
+                                })))));
 
         LOG.info("Seasonal LODs loaded.");
     }
@@ -119,6 +143,7 @@ public class SeasonalLods implements ClientModInitializer {
         if (mc.level == null) {
             SeasonMetaTexture.INSTANCE.clear();
             lastSubSeason = null;
+            lastEpoch = null;
             armedTicks = -1;
             sweepsLeft = 0;
             settleTicks = -1;
@@ -136,6 +161,17 @@ public class SeasonalLods implements ClientModInitializer {
                 armedTicks = SEASON_DELAY_TICKS;
             }
             lastSubSeason = now;
+        }
+
+        // Season Cache restarts its snow map on a season change. The bits arrive after
+        // the season does, so sweep again when its epoch moves. Same delay as a season change.
+        if (snowTint) {
+            Integer epoch = SnowTint.epoch();
+            if (epoch != null && lastEpoch != null && !epoch.equals(lastEpoch)) {
+                LOG.info("Season Cache epoch {} -> {}. Arming a sweep.", lastEpoch, epoch);
+                armedTicks = SEASON_DELAY_TICKS;
+            }
+            lastEpoch = epoch;
         }
 
         int armed = armedTicks;
@@ -169,6 +205,27 @@ public class SeasonalLods implements ClientModInitializer {
                 startSweep();
             }
         }
+    }
+
+    private int setSnow(net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource src, boolean on) {
+        if (!snowTint) {
+            src.sendFeedback(Component.literal("Season Cache is not installed. No snow tint."));
+            return 0;
+        }
+        SnowTint.enabled = on;
+        int n = startSweep(); // new setting only shows after a rebuild
+        src.sendFeedback(Component.literal("Snow tint " + (on ? "on" : "off") + ". Queued " + n + " sections."));
+        return Command.SINGLE_SUCCESS;
+    }
+
+    private String snowReport() {
+        if (!snowTint) return "Season Cache is not installed. No snow tint.";
+        return "Snow tint " + (SnowTint.enabled ? "on" : "off")
+                + " | color events " + SnowTint.calls.get()
+                + " | in snowy chunks " + SnowTint.snowy.get()
+                + " | recolored " + SnowTint.applied.get()
+                + " | no server bit yet " + SnowTint.unknown.get()
+                + " | epoch " + SnowTint.epoch();
     }
 
     private static Season.SubSeason currentSubSeason(Minecraft mc) {
